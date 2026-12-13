@@ -814,6 +814,11 @@ class SamsungACClient:
 
         response = data.get("controlResponse") if isinstance(data, dict) else None
         if not response:
+            # Some firmwares (seen on AR18BSEAAWKNAZ) confirm a write by
+            # echoing the written resource instead of a controlResponse.
+            if isinstance(data, dict) and _echoes_written_key(payload, data):
+                return True
+
             LOGGER.warning("POST %s: no controlResponse in reply", resource.value)
             return False
 
@@ -1011,6 +1016,13 @@ def _noop_verify(
 def _samsung_val(data: dict, key: str) -> Any:
     """Look up a value by bare key or Samsung-prefixed key."""
     return data.get(key, data.get(f"{SAMSUNG_PREFIX}{key}"))
+
+
+def _echoes_written_key(payload: dict, reply: dict) -> bool:
+    """Return True if the reply carries a written key, ignoring the prefix."""
+    written = {str(key).removeprefix(SAMSUNG_PREFIX) for key in payload}
+    echoed = {str(key).removeprefix(SAMSUNG_PREFIX) for key in reply}
+    return bool(written & echoed)
 
 
 def _to_int(value: Any) -> int | None:

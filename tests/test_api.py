@@ -902,6 +902,17 @@ class TestPostValidation:
         )
         assert result is True
 
+    def test_success_echoed_resource(self) -> None:
+        """Accepts 2.04 whose body echoes the written key, with or without prefix."""
+        assert self._post("2.04", {"temperature": 22.0}, {"temperature": 22.0}) is True
+        prefixed = {f"{SAMSUNG_PREFIX}power": "On"}
+        assert self._post("2.04", prefixed, prefixed) is True
+        assert self._post("2.04", {"power": "On"}, prefixed) is True
+
+    def test_failure_code_with_echoed_resource(self) -> None:
+        """Rejects an echoed resource when the code is not 2.04."""
+        assert self._post("4.00", {"temperature": 22.0}, {"temperature": 22.0}) is False
+
     def test_success_error_code_unchanged(self) -> None:
         """Accepts 2.04 with controlResponse.errorCode='unchanged'."""
         result = self._post(
