@@ -222,6 +222,85 @@ class TestParseResponse:
         assert payload == [1, 2, 3]
 
 
+class TestReceiveResponse:
+    """Tests for matching responses to requests on a shared socket."""
+
+    @staticmethod
+    def _wire(
+        client: SamsungACClient, datagrams: list[bytes]
+    ) -> tuple[MagicMock, object]:
+        """Attach a fake connection that yields the given datagrams."""
+        conn = MagicMock()
+        conn.recv.side_effect = datagrams
+        client._conn = conn
+        client._sock = MagicMock()
+        remaining = len(datagrams)
+
+        def fake_select(rlist: list, *_args: object) -> tuple[list, list, list]:
+            nonlocal remaining
+            if remaining:
+                remaining -= 1
+                return rlist, [], []
+
+            return [], [], []
+
+        return conn, fake_select
+
+    @staticmethod
+    def _response(token: int, msg_type: int = 2, mid: int = 0x1234) -> bytes:
+        """Build a 2.05 response with a one-byte token and a CBOR payload."""
+        header = bytes([0x40 | (msg_type << 4) | 1, 0x45])
+        header += mid.to_bytes(2) + bytes([token])
+        return header + bytes([0xFF]) + cbor2.dumps({"ok": token})
+
+    def test_stale_responses_are_skipped(self, client: SamsungACClient) -> None:
+        """Late answers to earlier requests do not use up the budget."""
+        client._mid = 0x73
+        stale = [self._response(0x67), self._response(0x67), self._response(0x71)]
+        conn, fake_select = self._wire(client, [*stale, self._response(0x73)])
+        with patch("custom_components.samsung_ac_local.api.select.select", fake_select):
+            code, payload = client._receive_response()
+
+        assert code == "2.05"
+        assert payload == {"ok": 0x73}
+        conn.send.assert_not_called()
+
+    def test_empty_ack_then_separate_response(self, client: SamsungACClient) -> None:
+        """An empty ACK is skipped and the confirmable response is acknowledged."""
+        client._mid = 0x10
+        empty_ack = bytes([0x60, 0x00, 0x00, 0x10])
+        separate = self._response(0x10, msg_type=0, mid=0xBEEF)
+        conn, fake_select = self._wire(client, [empty_ack, separate])
+        with patch("custom_components.samsung_ac_local.api.select.select", fake_select):
+            code, payload = client._receive_response()
+
+        assert code == "2.05"
+        assert payload == {"ok": 0x10}
+        conn.send.assert_called_once_with(bytes([0x60, 0x00, 0xBE, 0xEF]))
+
+    def test_stale_confirmable_response_is_acknowledged(
+        self, client: SamsungACClient
+    ) -> None:
+        """A resent confirmable response is acknowledged so the AC stops."""
+        client._mid = 0x20
+        stale = self._response(0x1F, msg_type=0, mid=0x0102)
+        conn, fake_select = self._wire(client, [stale, self._response(0x20)])
+        with patch("custom_components.samsung_ac_local.api.select.select", fake_select):
+            client._receive_response()
+
+        conn.send.assert_called_once_with(bytes([0x60, 0x00, 0x01, 0x02]))
+
+    def test_no_matching_response_raises(self, client: SamsungACClient) -> None:
+        """Only stale datagrams and then silence is reported as no response."""
+        client._mid = 0x30
+        _conn, fake_select = self._wire(client, [self._response(0x2F)])
+        with (
+            patch("custom_components.samsung_ac_local.api.select.select", fake_select),
+            pytest.raises(SamsungACRequestError),
+        ):
+            client._receive_response()
+
+
 class TestFindPayloadOffset:
     """Tests for _find_payload_offset option traversal."""
 

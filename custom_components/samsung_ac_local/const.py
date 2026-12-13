@@ -35,6 +35,11 @@ COAP_OPTION_EXT_TWO_BYTE = 14
 # CoAP payload marker byte (separates options from payload)
 COAP_PAYLOAD_MARKER = 0xFF
 
+# CoAP fixed header length, confirmable message type and empty message code
+COAP_HEADER_LEN = 4
+COAP_TYPE_CON = 0
+COAP_CODE_EMPTY = 0
+
 
 class Resource(StrEnum):
     """

@@ -22,12 +22,15 @@ import cbor2
 from OpenSSL import SSL, crypto
 
 from .const import (
+    COAP_CODE_EMPTY,
     COAP_FORMAT_CBOR,
     COAP_GET,
+    COAP_HEADER_LEN,
     COAP_OPTION_EXT_THRESHOLD,
     COAP_OPTION_EXT_TWO_BYTE,
     COAP_PAYLOAD_MARKER,
     COAP_POST,
+    COAP_TYPE_CON,
     DTLS_PORT,
     FAN_INDEX_TO_MODE,
     FAN_MODE_TO_INDEX,
@@ -712,27 +715,41 @@ class SamsungACClient:
         return None, None
 
     def _receive_response(self) -> tuple[str, dict | None]:
-        """Wait for a CoAP response within the retry/timeout budget."""
+        """
+        Wait for the CoAP response to the request just sent.
+
+        Datagrams that answer an earlier request (late or resent by the AC)
+        are skipped without using up the budget, so one stale datagram can
+        no longer shift every following response by one.
+        """
         expected_token = self._mid & 0xFF
         # CoAP header is 4 bytes + 1 byte token (TKL=1)
         token_offset = 4
         min_response_len = token_offset + 1
+        deadline = time.monotonic() + self._max_retries * self._recv_timeout
 
-        for _ in range(self._max_retries):
-            ready, _, _ = select.select([self._active_sock], [], [], self._recv_timeout)
+        while (remaining := deadline - time.monotonic()) > 0:
+            ready, _, _ = select.select([self._active_sock], [], [], remaining)
             if not ready:
+                break
+
+            try:
+                data = self._active_conn.recv(4096)
+            except SSL.WantReadError:
+                # DTLS record without application data
                 continue
 
-            data = self._active_conn.recv(4096)
+            self._acknowledge(data)
 
             # Validate token matches our request
             if len(data) < min_response_len or data[token_offset] != expected_token:
                 LOGGER.debug(
-                    "Discarding mismatched response (expected token %02x, got %s)",
+                    "Skipping stale response (expected token %02x, got %s, header %s)",
                     expected_token,
                     data[token_offset : token_offset + 1].hex()
                     if len(data) > token_offset
                     else "short",
+                    data[:4].hex(),
                 )
                 continue
 
@@ -740,6 +757,25 @@ class SamsungACClient:
 
         msg = f"No response after {self._max_retries} attempts"
         raise SamsungACRequestError(msg)
+
+    def _acknowledge(self, data: bytes) -> None:
+        """
+        Acknowledge a confirmable CoAP message.
+
+        Some firmwares send responses as confirmable messages and resend
+        them until acknowledged; the copies pile up in the socket buffer.
+        """
+        if len(data) < COAP_HEADER_LEN:
+            return
+
+        is_confirmable = (data[0] >> 4) & 0x03 == COAP_TYPE_CON
+        if not is_confirmable or data[1] == COAP_CODE_EMPTY:
+            return
+
+        # Empty ACK: Ver=1, Type=ACK, TKL=0, code 0.00, same message ID
+        ack = bytes([0x60, COAP_CODE_EMPTY, data[2], data[3]])
+        with contextlib.suppress(SSL.Error, OSError):
+            self._active_conn.send(ack)
 
     # --- Convenience wrappers (private) ---
     def _get(self, resource: Resource) -> dict | None:
